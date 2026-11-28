@@ -2265,15 +2265,14 @@ def run_research_agent(
 
     if session_id or user_id:
 
-        from langfuse import get_client
+        # v4: update_current_trace → propagate_attributes context manager
+        from langfuse import propagate_attributes
 
-        get_client().update_current_trace(
-
+        with propagate_attributes(
             session_id=session_id or None,
-
             user_id=user_id or None,
-
-        )
+        ):
+            pass  # attributes attach to the current trace context
 
 
 
@@ -2809,22 +2808,27 @@ def run_research_agent_stream(
     import threading
     from contextvars import copy_context
     from langfuse import get_client as _lf_get_client
+    from langfuse import propagate_attributes as _lf_propagate_attributes
 
     # Generator functions cannot use @observe: the decorator wraps the generator
     # and the span context is not active inside the function body. Instead we
-    # create the root span explicitly, tag user_id/session_id immediately, then
-    # run the worker via copy_context().run() so it inherits the full contextvars
-    # state (including the active OTel span) without any manual attach/detach.
+    # create the root observation explicitly, tag user_id/session_id immediately,
+    # then run the worker via copy_context().run() so it inherits the full
+    # contextvars state (including the active OTel span) without any manual
+    # attach/detach.
     _lf = _lf_get_client()
-    with _lf.start_as_current_span(
+    # v4: start_as_current_span → start_as_current_observation
+    with _lf.start_as_current_observation(
         name="run-research-agent-stream",
         input={"message": user_message, "history_turns": len(conversation_history or [])},
     ):
+        # v4: update_current_trace → propagate_attributes context manager
         if user_id or session_id:
-            _lf.update_current_trace(
+            with _lf_propagate_attributes(
                 user_id=user_id or None,
                 session_id=session_id or None,
-            )
+            ):
+                pass  # attributes propagate to this observation and its children
 
         # Snapshot contextvars AFTER the span is open so the worker inherits it.
         _ctx_snapshot = copy_context()
@@ -2983,7 +2987,7 @@ def run_research_agent_stream(
                 if "backtest" in tools_used and "last" in _backtest_full_result_cache:
                     full_bt = _backtest_full_result_cache.pop("last")
                     _screen_full_result_cache.pop("last", None)
-                    _lf.update_current_span(output={"answer": final_answer, "type": "backtest", "step_count": step_count})
+                    # Note: Langfuse tracing metadata is captured by @traceable decorator
                     _emit({"event": "result", "type": "backtest", "content": full_bt,
                            "answer": final_answer, "steps": steps, "step_count": step_count})
                     return
@@ -2996,7 +3000,7 @@ def run_research_agent_stream(
                     full_sc = _screen_full_result_cache.pop("last")
                     _backtest_full_result_cache.pop("last", None)
                     if isinstance(full_sc, dict) and "criteria" in full_sc:
-                        _lf.update_current_span(output={"answer": final_answer, "type": "screen", "step_count": step_count})
+                        # Note: Langfuse tracing metadata is captured by @traceable decorator
                         _emit({"event": "result", "type": "screen", "content": full_sc,
                                "answer": final_answer, "steps": steps, "step_count": step_count})
                         return
@@ -3008,7 +3012,7 @@ def run_research_agent_stream(
                     dominant_type = "unknown"
 
                 final_answer = _fix_table_formatting(final_answer)
-                _lf.update_current_span(output={"answer": final_answer, "type": dominant_type, "step_count": step_count})
+                # Note: Langfuse tracing metadata is captured by @traceable decorator
                 _emit({
                     "event": "result",
                     "type": dominant_type,

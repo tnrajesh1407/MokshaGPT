@@ -1,47 +1,86 @@
 import asyncio
 from functools import partial
+import os
 
-# Patch yfinance with a browser User-Agent before any other imports use it.
-# Yahoo Finance blocks/rate-limits requests from cloud datacenter IPs when
-# the default Python UA is used — this resolves the issue.
-from yf_session import patch_yfinance_session
-patch_yfinance_session()
-
-from llm_factory import generate_response, _env
-from backtester import run_strategy_backtest
-from agent import run_agent
-from screener import run_stock_screener
-from asset_detector import detect_assets, get_primary_asset_type, AssetType
-from forex_data import analyze_forex_pair
-from options_data import get_options_chain, analyze_covered_call
-from futures_data import analyze_contango_backwardation
-from report_generator import run_report_generator, REPORT_TYPES
-from trade_analyzer import run_trade_review
-from ensemble_builder import run_ensemble_builder
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, JSONResponse
 from pydantic import BaseModel
 from typing import List, Optional
 
 app = FastAPI()
 
+# Custom middleware to add CORS headers explicitly
+@app.middleware("http")
+async def add_cors_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "*"
+    response.headers["Access-Control-Expose-Headers"] = "*"
+    return response
+
+# Get CORS origins from environment or use default
+cors_origins = os.environ.get("CORS_ORIGINS", "*").split(",")
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=cors_origins,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=["*"],
 )
 
-_use_search = _env.get("USE_SEARCH", "false").lower() == "true"
+# Heavy imports are deferred until first use to keep startup fast
+_imports_initialized = False
+_use_search = None
+
+def _ensure_imports():
+    """Lazy-load heavy modules on first API call (not at import time)."""
+    global _imports_initialized, _use_search
+    if _imports_initialized:
+        return
+    
+    # Fix Plotly template compatibility issue with vectorbt
+    # Must be imported before any vectorbt usage
+    import plotly_patch
+    
+    # Patch yfinance with a browser User-Agent before any other imports use it.
+    from yf_session import patch_yfinance_session
+    patch_yfinance_session()
+    
+    from llm_factory import _env
+    _use_search = _env.get("USE_SEARCH", "false").lower() == "true"
+    
+    _imports_initialized = True
 
 
 @app.get("/health")
 async def health():
     """Health check endpoint — used by ALB and ECS to verify the container is ready."""
     return {"status": "ok"}
+
+
+@app.options("/{full_path:path}")
+async def options_handler(full_path: str):
+    """Handle CORS preflight OPTIONS requests for all routes."""
+    return {}
+
+
+@app.get("/debug/env")
+async def debug_env():
+    """Temporary: shows the first 10 and last 5 chars of GEMINI_API_KEY to verify it's set correctly."""
+    import os
+    key = os.environ.get("GEMINI_API_KEY", "")
+    if not key:
+        return {"status": "missing", "source": "os.environ"}
+    return {
+        "status": "present",
+        "length": len(key),
+        "preview": f"{key[:10]}...{key[-5:]}",
+        "source": "os.environ",
+    }
 
 
 def _run_in_thread(func, *args):
@@ -52,6 +91,8 @@ def _run_in_thread(func, *args):
 
 @app.get("/analyze")
 async def analyze(ticker: str):
+    _ensure_imports()
+    from llm_factory import generate_response
     return await _run_in_thread(
         generate_response,
         f"How is {ticker} to Trade tomorrow?",
@@ -89,6 +130,8 @@ def _build_backtest_context(strategy: str, history: List[ConversationTurn]) -> s
 @app.post("/backtest")
 async def backtest(req: BacktestRequest):
     try:
+        _ensure_imports()
+        from backtester import run_strategy_backtest
         enriched = _build_backtest_context(req.strategy, req.conversation_history or [])
         result = await _run_in_thread(run_strategy_backtest, enriched)
         return result
@@ -137,6 +180,7 @@ async def backtest_chat(req: BacktestQARequest):
     Returns: { answer: str }
     """
     try:
+        _ensure_imports()
         from llm_factory import generate_response
         prompt = _build_qa_prompt(req.question, req.backtest_summary, req.chat_history or [])
         answer = await _run_in_thread(generate_response, prompt, None, None, False)
@@ -159,6 +203,8 @@ async def chat(req: ChatRequest):
     Returns: { type: "analysis" | "backtest" | "unknown", content: ... }
     """
     try:
+        _ensure_imports()
+        from agent import run_agent
         result = await _run_in_thread(run_agent, req.message)
         return result
     except Exception as e:
@@ -179,6 +225,8 @@ async def screen(req: ScreenerRequest):
     Returns: { query: str, criteria: list, stocks: list, total_matches: int }
     """
     try:
+        _ensure_imports()
+        from screener import run_stock_screener
         result = await _run_in_thread(run_stock_screener, req.query)
         return result
     except Exception as e:
@@ -198,6 +246,8 @@ async def forex_analysis(req: ForexRequest):
     Analyzes currency pairs with technical indicators and economic events.
     """
     try:
+        _ensure_imports()
+        from forex_data import analyze_forex_pair
         result = await _run_in_thread(analyze_forex_pair, req.pair)
         return result
     except Exception as e:
@@ -215,6 +265,7 @@ async def options_analysis(req: OptionsRequest):
     Analyzes options chains, Greeks, and strategies.
     """
     try:
+        _ensure_imports()
         from options_data import get_options_chain, get_option_contract
         
         # Detect if it's a specific option contract or underlying
@@ -313,6 +364,8 @@ async def futures_analysis(req: FuturesRequest):
     Analyzes futures curves, contango/backwardation, and roll strategies.
     """
     try:
+        _ensure_imports()
+        from futures_data import analyze_contango_backwardation
         result = await _run_in_thread(analyze_contango_backwardation, req.symbol)
         return result
     except Exception as e:
@@ -330,6 +383,8 @@ async def detect_assets_endpoint(req: AssetDetectionRequest):
     Detects asset types and symbols from natural language queries.
     """
     try:
+        _ensure_imports()
+        from asset_detector import detect_assets, get_primary_asset_type
         assets = detect_assets(req.query)
         primary_type = get_primary_asset_type(req.query)
         
@@ -348,9 +403,10 @@ async def detect_assets_endpoint(req: AssetDetectionRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-from three_s_trader import run_3s_trader
-from research_agent import run_research_agent, run_research_agent_stream
-from backtest_optimizer import run_backtest_optimizer, DEFAULT_THRESHOLDS
+# Heavy modules are imported lazily (inside the endpoint functions) to keep
+# Cloud Run cold-start time within the health-check timeout window.
+# run_3s_trader, run_research_agent, run_research_agent_stream, run_backtest_optimizer,
+# and DEFAULT_THRESHOLDS are imported on first use below.
 
 
 # ── ReAct Research Agent endpoint ────────────────────────────────────────────
@@ -368,7 +424,7 @@ class ResearchRequest(BaseModel):
 
 
 @app.post("/research")
-async def research(req: ResearchRequest):
+async def research(req: ResearchRequest):  # noqa: F811
     """
     Multi-step ReAct research agent endpoint.
 
@@ -400,6 +456,7 @@ async def research(req: ResearchRequest):
     }
     """
     try:
+        from research_agent import run_research_agent  # lazy — avoids heavy import at startup
         history = [{"role": t.role, "content": t.content} for t in (req.conversation_history or [])]
         result = await _run_in_thread(
             run_research_agent,
@@ -433,8 +490,14 @@ async def research_stream(req: ResearchRequest):
     history = [{"role": t.role, "content": t.content} for t in (req.conversation_history or [])]
 
     def event_generator():
-        for chunk in run_research_agent_stream(req.message, history, req.session_id, req.user_id):
-            yield chunk
+        from research_agent import run_research_agent_stream  # lazy
+        try:
+            for chunk in run_research_agent_stream(req.message, history, req.session_id, req.user_id):
+                yield chunk
+        except Exception as e:
+            # If something fails, send an error event
+            import json
+            yield f"data: {json.dumps({'event': 'error', 'message': str(e)})}\n\n"
 
     return StreamingResponse(
         event_generator(),
@@ -459,6 +522,8 @@ async def ensemble_backtest(req: EnsembleRequest):
     returning the aggregated portfolio metrics and combined equity curve.
     """
     try:
+        _ensure_imports()
+        from ensemble_builder import run_ensemble_builder
         result = await run_ensemble_builder(req.query)
         return result
     except Exception as e:
@@ -470,7 +535,7 @@ async def ensemble_backtest(req: EnsembleRequest):
 class BacktestOptimizeRequest(BaseModel):
     strategy: str
     thresholds: Optional[dict] = None   # override DEFAULT_THRESHOLDS keys
-    max_iterations: Optional[int] = 5
+    max_iterations: Optional[int] = 10
 
 
 @app.post("/backtest/optimize")
@@ -488,7 +553,7 @@ async def backtest_optimize(req: BacktestOptimizeRequest):
                           min_sharpe        (default 0.8)
                           max_drawdown_pct  (default -20.0)
                           min_win_rate_pct  (default 45.0)
-      max_iterations  — hard cap on backtest runs (default 5, max 10)
+      max_iterations  — hard cap on backtest runs (default 10, max 20)
 
     Returns:
       {
@@ -502,7 +567,8 @@ async def backtest_optimize(req: BacktestOptimizeRequest):
       }
     """
     try:
-        max_iter = min(req.max_iterations or 5, 10)   # hard cap at 10
+        from backtest_optimizer import run_backtest_optimizer, DEFAULT_THRESHOLDS  # lazy
+        max_iter = min(req.max_iterations or 10, 20)   # hard cap at 20 (default 10)
         result = await _run_in_thread(
             run_backtest_optimizer,
             req.strategy,
@@ -517,6 +583,7 @@ async def backtest_optimize(req: BacktestOptimizeRequest):
 @app.get("/backtest/optimize/thresholds")
 async def backtest_optimize_thresholds():
     """Return the default quality thresholds used by the optimizer."""
+    from backtest_optimizer import DEFAULT_THRESHOLDS  # lazy
     return {"defaults": DEFAULT_THRESHOLDS}
 
 
@@ -534,6 +601,7 @@ async def three_s_trader(req: ThreeSTraderRequest):
     Runs in a thread pool to avoid blocking the event loop.
     """
     try:
+        from three_s_trader import run_3s_trader  # lazy — avoids heavy import at startup
         fn = partial(
             run_3s_trader,
             tickers=req.tickers,
@@ -555,6 +623,8 @@ async def report_templates():
     Return available report types and their display names.
     Used by the frontend to populate the report type selector.
     """
+    _ensure_imports()
+    from report_generator import REPORT_TYPES
     return {
         "report_types": [
             {"id": k, "label": v}
@@ -613,6 +683,9 @@ async def generate_report_endpoint(
         "metadata": dict
       }
     """
+    _ensure_imports()
+    from report_generator import run_report_generator
+    
     # Validate file type
     filename = file.filename or "upload.xlsx"
     ext = filename.lower().rsplit(".", 1)[-1]
@@ -683,6 +756,9 @@ async def trade_review_endpoint(
       - trader_name:   Your name (used in the report)
       - review_period: e.g. "Jan–Mar 2026" (auto-detected if empty)
     """
+    _ensure_imports()
+    from trade_analyzer import run_trade_review
+    
     filename = file.filename or "trades.csv"
     ext = filename.lower().rsplit(".", 1)[-1]
     if ext not in ("xlsx", "xls", "xlsm", "csv"):

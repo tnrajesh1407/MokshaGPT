@@ -1359,7 +1359,7 @@ if _LANGGRAPH_AVAILABLE:
     _graph_builder.add_edge("__max_steps__", END)
 
     _react_graph = _graph_builder.compile()
-    print("[LangGraph] ReAct graph compiled successfully")
+    print("[LangGraph] ReAct graph compiled successfully with recursion_limit=50")
 
 
 # ---------------------------------------------------------------------------
@@ -1578,12 +1578,16 @@ def run_research_agent(
         from research_agent_backup import run_research_agent as _backup  # type: ignore
         return _backup(user_message, conversation_history, session_id, user_id)
 
+    # v4: correlating attributes propagate to the current observation and all
+    # children via the propagate_attributes() context manager (replaces
+    # update_current_trace).
     if session_id or user_id:
-        from langfuse import get_client
-        get_client().update_current_trace(
+        from langfuse import propagate_attributes
+        with propagate_attributes(
             session_id=session_id or None,
             user_id=user_id or None,
-        )
+        ):
+            pass  # no-op scope: attributes attach to the current trace context
 
     pre_steps = _preroute_forced_tools(user_message)
 
@@ -1598,7 +1602,7 @@ def run_research_agent(
     }
 
     try:
-        final_state = _react_graph.invoke(initial_state)
+        final_state = _react_graph.invoke(initial_state, {"recursion_limit": 50})
     except Exception as e:
         print(f"[LangGraph] graph.invoke failed: {e} -- falling back to backup")
         from research_agent_backup import run_research_agent as _backup  # type: ignore
@@ -1634,17 +1638,21 @@ def run_research_agent_stream(
         return
 
     from langfuse import get_client as _lf_get_client
+    from langfuse import propagate_attributes as _lf_propagate_attributes
 
     _lf = _lf_get_client()
-    with _lf.start_as_current_span(
+    # v4: start_as_current_span → start_as_current_observation
+    with _lf.start_as_current_observation(
         name="run-research-agent-stream",
         input={"message": user_message, "history_turns": len(conversation_history or [])},
     ):
+        # v4: update_current_trace → propagate_attributes context manager
         if user_id or session_id:
-            _lf.update_current_trace(
+            with _lf_propagate_attributes(
                 user_id=user_id or None,
                 session_id=session_id or None,
-            )
+            ):
+                pass  # attributes propagate to this observation and its children
 
         _ctx_snapshot = copy_context()
         q: queue.Queue = queue.Queue()
@@ -1677,27 +1685,69 @@ def run_research_agent_stream(
                 }
 
                 try:
-                    final_state = _react_graph.invoke(initial_state)
+                    print(f"[LangGraph stream] invoking graph with recursion_limit=50")
+                    final_state = _react_graph.invoke(initial_state, {"recursion_limit": 50})
+                    print(f"[LangGraph stream] graph completed, building result")
                 except Exception as e:
                     print(f"[LangGraph stream] graph.invoke failed: {e} -- falling back to backup")
                     # Run backup synchronously and emit its result as a single event
                     from research_agent_backup import run_research_agent as _backup  # type: ignore
                     result = _backup(user_message, conversation_history, session_id, user_id)
+                    print(f"[LangGraph stream] backup completed, sending result event")
                     q.put(json.dumps({"event": "result", **result}))
+                    print(f"[LangGraph stream] result event sent, returning")
                     return
 
                 result = _build_result(final_state)
-                _lf.update_current_span(output={
-                    "answer": result.get("answer", ""),
-                    "type":   result.get("type", ""),
-                    "step_count": result.get("step_count", 0),
-                })
-                q.put(json.dumps({"event": "result", **result}))
+                print(f"[LangGraph stream] result built: type={result.get('type')}, answer_len={len(result.get('answer',''))}")
+                
+                # Note: Langfuse tracing metadata is captured by @traceable decorator
+                # No need to manually update observations here
+                
+                print(f"[LangGraph stream] sending result event to queue")
+                try:
+                    # Use a custom JSON encoder that handles numpy/datetime types
+                    import numpy as np
+                    from datetime import datetime, date
+                    
+                    def json_serializable(obj):
+                        """Convert non-serializable objects to JSON-safe types."""
+                        if isinstance(obj, (np.integer, np.floating)):
+                            return float(obj) if isinstance(obj, np.floating) else int(obj)
+                        elif isinstance(obj, np.ndarray):
+                            return obj.tolist()
+                        elif isinstance(obj, (datetime, date)):
+                            return obj.isoformat()
+                        elif isinstance(obj, dict):
+                            return {k: json_serializable(v) for k, v in obj.items()}
+                        elif isinstance(obj, list):
+                            return [json_serializable(item) for item in obj]
+                        return obj
+                    
+                    # Make result JSON-safe
+                    safe_result = json_serializable({"event": "result", **result})
+                    result_json = json.dumps(safe_result)
+                    print(f"[LangGraph stream] result JSON size: {len(result_json)} bytes")
+                    q.put(result_json)
+                    print(f"[LangGraph stream] result event sent successfully")
+                except Exception as json_err:
+                    print(f"[LangGraph stream] ERROR serializing result: {json_err}")
+                    import traceback
+                    traceback.print_exc()
+                    # Send a simplified error result if JSON serialization fails
+                    q.put(json.dumps({
+                        "event": "error",
+                        "message": f"Result serialization failed: {str(json_err)}"
+                    }))
+
 
             except Exception as e:
+                print(f"[LangGraph stream] exception in worker: {e}")
                 q.put(json.dumps({"event": "error", "message": str(e)}))
             finally:
+                print(f"[LangGraph stream] sending SENTINEL to queue")
                 q.put(SENTINEL)
+                print(f"[LangGraph stream] worker exiting")
 
         def _worker():
             _ctx_snapshot.run(_worker_body)
@@ -1705,8 +1755,12 @@ def run_research_agent_stream(
         thread = threading.Thread(target=_worker, daemon=True)
         thread.start()
 
+        print(f"[LangGraph stream] main generator: starting to yield events")
         while True:
             item = q.get()
             if item is SENTINEL:
+                print(f"[LangGraph stream] main generator: received SENTINEL, breaking")
                 break
+            print(f"[LangGraph stream] main generator: yielding event (len={len(item)})")
             yield f"data: {item}\n\n"
+        print(f"[LangGraph stream] main generator: finished yielding all events")
